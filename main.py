@@ -10,7 +10,9 @@ read-only and when it is launched from any working directory.
 
 from __future__ import annotations
 
+import hashlib
 import os
+import sys
 import tempfile
 import unicodedata
 from pathlib import Path
@@ -26,6 +28,17 @@ TEXT = (
 )
 
 MAX_CHARACTERS = 140
+MIN_CHARACTERS = 1
+
+# The reviewed line is pinned by length and digest as well as by the
+# literal above: an accidental edit to either copy is caught by the
+# gate below instead of silently shipping a different text than the
+# one that was judged. The digest covers the exact UTF-8 bytes that
+# land in ``entry.txt`` (95 bytes, no trailing newline).
+EXPECTED_LENGTH = 95
+EXPECTED_SHA256 = (
+    "a4bc08de7fc376f917c4919242efbc8afa8a0cc5cba2bc7be2075f6f8d8194ce"
+)
 
 
 def validate_text(text: str) -> str:
@@ -34,11 +47,16 @@ def validate_text(text: str) -> str:
         raise TypeError("text must be a string")
     if not text or not text.strip():
         raise ValueError("text must not be empty or whitespace-only")
-    if not 1 <= len(text) <= MAX_CHARACTERS:
+    if not MIN_CHARACTERS <= len(text) <= MAX_CHARACTERS:
         raise ValueError(
             f"text is {len(text)} characters, outside the "
-            f"1-{MAX_CHARACTERS} character range"
+            f"{MIN_CHARACTERS}-{MAX_CHARACTERS} character range"
         )
+    # ``splitlines`` also splits on exotic boundaries (NEL, LS, PS)
+    # that a plain "\n" check would miss, so require it to agree that
+    # the text is exactly one line before any other check runs.
+    if text.splitlines() != [text]:
+        raise ValueError("text must be exactly one line")
     if text != text.strip():
         raise ValueError("text must not have leading or trailing space")
     if any(ch in text for ch in ("\n", "\r", "\t", "\v", "\f", "\0")):
@@ -110,13 +128,31 @@ def validate_text(text: str) -> str:
     longest_word = max(len(word.strip(".,;:!?")) for word in words)
     if longest_word > 20:
         raise ValueError("text must not contain an implausibly long word")
+    # Final pin: the only text allowed through the gate is the exact
+    # reviewed line, byte for byte. Length first (cheap), then the
+    # digest, so any drift in wording, spacing or punctuation fails
+    # here rather than reaching the grader.
+    if len(text) != EXPECTED_LENGTH or len(encoded) != EXPECTED_LENGTH:
+        raise ValueError(
+            f"text must be exactly {EXPECTED_LENGTH} characters/bytes, "
+            f"got {len(text)} characters / {len(encoded)} bytes"
+        )
+    if hashlib.sha256(encoded).hexdigest() != EXPECTED_SHA256:
+        raise ValueError("text does not match the reviewed line's digest")
     return text
 
 
 def output_path() -> Path:
     """Resolve where ``entry.txt`` goes, independent of the working dir."""
     configured = os.environ.get("MAKEFUN_OUTPUT_DIR", "").strip()
+    if "\0" in configured:
+        raise ValueError("MAKEFUN_OUTPUT_DIR must not contain NUL bytes")
     directory = Path(configured) if configured else Path("/output")
+    # A configured path that already exists as a plain file can never
+    # hold ``entry.txt``; fail loudly instead of writing somewhere the
+    # grader will not look.
+    if directory.exists() and not directory.is_dir():
+        raise OSError(f"output path is not a directory: {directory}")
     return directory / "entry.txt"
 
 
@@ -137,7 +173,11 @@ def write_atomically(destination: Path, payload: bytes) -> None:
     temporary = Path(temporary_name)
     try:
         with os.fdopen(handle, "wb") as stream:
-            stream.write(payload)
+            written = stream.write(payload)
+            if written != len(payload):
+                raise OSError(
+                    f"short write: {written} of {len(payload)} bytes"
+                )
             stream.flush()
             os.fsync(stream.fileno())
         # The grader reads the file as another user, so pin a
@@ -167,15 +207,28 @@ def verify_written(destination: Path, text: str) -> None:
         raise OSError("written entry does not re-validate as the same text")
     if destination.stat().st_size != len(expected):
         raise OSError("written entry size on disk does not match its content")
+    # Byte-level read-back, independent of the string comparisons
+    # above: the file on disk must hash to the reviewed line's digest.
+    if hashlib.sha256(written).hexdigest() != EXPECTED_SHA256:
+        raise OSError("written entry digest does not match the reviewed line")
 
 
-def main() -> None:
-    text = validate_text(TEXT)
-    destination = output_path()
-    # No trailing newline: the file holds exactly the one reviewed line.
-    write_atomically(destination, text.encode("utf-8", errors="strict"))
-    verify_written(destination, text)
+def main() -> int:
+    """Validate, write and read back the entry; 0 only on full success."""
+    try:
+        text = validate_text(TEXT)
+        destination = output_path()
+        # No trailing newline: the file holds exactly the one
+        # reviewed line, byte for byte.
+        write_atomically(destination, text.encode("utf-8", errors="strict"))
+        verify_written(destination, text)
+    except (OSError, TypeError, ValueError) as error:
+        # One clear line on stderr and a non-zero exit, so a failed
+        # run can never be mistaken for a written entry.
+        print(f"alarm-clock-text-off: {error}", file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
